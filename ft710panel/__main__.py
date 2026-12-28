@@ -15,6 +15,7 @@ from .audio import AudioError, Decoder, RadioAudio
 from .ft4222 import FT4222
 from .panel import FULL_W, H, KEYS_H, Panel
 from .scope import ScopeReader
+from .share import FLRIG_PORT, HAMLIB_PORT, Share
 
 
 class Bridge(QObject):
@@ -76,7 +77,13 @@ def main():
     ap = argparse.ArgumentParser(prog="ft710panel", description="Native front panel for the Yaesu FT-710")
     ap.add_argument("--demo", action="store_true", help="use a simulated radio")
     ap.add_argument("--port", help="serial port of the radio (default: found automatically)")
+    ap.add_argument("--flrig-port", type=int, metavar="N", help=f"share the radio like flrig (default {FLRIG_PORT}, 0: off)")
+    ap.add_argument("--hamlib-port", type=int, metavar="N", help=f"share it like rigctld (default {HAMLIB_PORT}, 0: off)")
     a = ap.parse_args()
+    if a.flrig_port is None:
+        a.flrig_port = 0 if a.demo else FLRIG_PORT      # a simulated radio is shared only on request
+    if a.hamlib_port is None:
+        a.hamlib_port = 0 if a.demo else HAMLIB_PORT
     app = QApplication(sys.argv[:1])
     app.setDesktopFileName("ft710panel")
     w, link, scope, bridge = build(a.demo, a.port)
@@ -87,6 +94,9 @@ def main():
     link.start()
     scope.start()
     w.decoder.start()
+    share = Share(link, a.flrig_port, a.hamlib_port)
+    if share.status:
+        w.setWindowTitle(f"{w.windowTitle()}  –  {share.status}")
     w.show()
     signal.signal(signal.SIGINT, lambda *_: app.exit(0))
     signal.signal(signal.SIGTERM, lambda *_: app.exit(0))
@@ -94,6 +104,7 @@ def main():
     tick.timeout.connect(lambda: None)
     tick.start()
     rc = app.exec()
+    share.stop()
     link.stop()                              # closes the serial port and the scope
     scope.stop()
     w.decoder.stop()

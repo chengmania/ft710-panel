@@ -81,6 +81,21 @@ MULTI has three positions: off, the radio's own oscilloscope and AF-FFT, and the
 - White text is received, amber text was sent. CW messages sent from this program are shown from their text. Paddle
   sending is decoded if the radio passes its sidetone to USB. Scroll the text to look back.
 
+## Other programs
+
+Only one program can hold the radio's serial port, so this one shares the radio with the others. It answers like
+flrig and like Hamlib's `rigctld`, on this computer only. The window title shows which of the two are active.
+
+| Program | Setting |
+|---|---|
+| fldigi | Configure > Rig Control > flrig: enable flrig control, address 127.0.0.1, port 12345. Turn off RigCAT and Hamlib. |
+| QSSTV and other Hamlib programs | Model 2, "NET rigctl", address `localhost:4532` |
+| Programs that support flrig | Address 127.0.0.1, port 12345 |
+
+They can read and set frequency, mode, filter width and split, several of them at the same time. They cannot make the
+radio transmit through this program: such requests are refused. Close flrig and `rigctld` first, since they use the
+same ports; `--flrig-port` and `--hamlib-port` choose others, 0 turns one off. With `--demo` both are off.
+
 ## Scope test
 
     .venv/bin/python -m ft710panel.probe 5

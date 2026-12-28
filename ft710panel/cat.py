@@ -108,6 +108,7 @@ class CatLink(threading.Thread):
         self.stop_flag = threading.Event()
         self.wake = threading.Event()       # a set command is waiting
         self.misses = 0
+        self.connected = False              # the state is current
 
     def send(self, cmd: str):
         """Queue a set command. Raises CatError if it is not on the safe list."""
@@ -168,6 +169,7 @@ class CatLink(threading.Thread):
                     self.sets.get_nowait()
                 for c in FAST + SLOW + RARE:
                     self.query(port, c)
+                self.connected = True
                 self.on_status(True, "")
                 i = j = 0
                 while not self.stop_flag.is_set():
@@ -204,6 +206,7 @@ class CatLink(threading.Thread):
                     self.wake.wait(self.period)
                 self._drain(port)               # closing: deliver what is still waiting
             except Exception as e:              # unplugged, busy, powered off: report and retry
+                self.connected = False
                 self.on_status(False, str(e))
                 self.stop_flag.wait(2)
             finally:
