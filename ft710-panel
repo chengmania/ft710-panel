@@ -1,0 +1,4 @@
+#!/bin/sh
+# FT-710 Panel launcher
+here="$(dirname "$(readlink -f "$0")")"
+PYTHONPATH="$here" exec "$here/.venv/bin/python" -m ft710panel "$@"

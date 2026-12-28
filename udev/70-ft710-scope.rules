@@ -1,0 +1,2 @@
+# Yaesu FT-710 spectrum data (FT4222H USB-SPI bridge, visible when SCU-LAN10 is ON)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ATTR{idProduct}=="601c", MODE="0660", GROUP="dialout", TAG+="uaccess"
