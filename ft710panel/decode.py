@@ -31,6 +31,7 @@ class Cw:
     SPAN = 800                                   # longest filter, 100 ms
     PULL = 70                                    # Hz the automatic tuning may move from the chosen tone
     LEARN = 100
+    WIDTH = 0.8                                  # filter length in dots
 
     def __init__(self, emit, tone=600.0):
         self.emit = emit
@@ -78,7 +79,7 @@ class Cw:
             self.afc()
         self.buf = np.concatenate((self.buf, self.mix(x, self.tone)))
         dit = self.dit if self.locked else min(self.dit, 9)              # speed unknown: allow for a fast sender
-        n = int(min(max(dit * self.HOP * 0.8, 100), self.SPAN))          # filter length follows the speed
+        n = int(min(max(dit * self.HOP * self.WIDTH, 100), self.SPAN))          # filter length follows the speed
         w = np.hanning(n + 2)[1:-1]
         k = (len(self.buf) - self.SPAN) // self.HOP
         if k <= 0:
@@ -87,11 +88,14 @@ class Cw:
         env = np.abs(np.lib.stride_tricks.sliding_window_view(self.buf, n)[idx] @ w) / w.sum()
         self.buf = self.buf[k * self.HOP:]
         self.hist.extend(env)
-        # 20th percentile: in the gaps while someone sends, in the noise otherwise
-        self.floor = float(np.percentile(self.hist, 20))
+        self.floor = self.noise(n)
         if len(self.hist) > self.LEARN:                           # half a second to learn the noise level first
             for e in env:
                 self.step(float(e))
+
+    def noise(self, n):
+        """The 20th percentile: in the gaps while someone sends, in the noise otherwise."""
+        return float(np.percentile(self.hist, 20))
 
     def afc(self):
         if not self.peak or self.peak < self.floor * 8:
@@ -245,8 +249,13 @@ class Cw:
 
 
 class Keyer(Cw):
-    """The operator's own sending: tone and speed are known from the radio's keyer, so nothing is guessed."""
-    LEARN, FALL = 10, 0.992
+    """The operator's own sending: tone and speed are known from the radio's keyer, so nothing is guessed.
+
+    The radio mutes the band when it transmits, and its sidetone can be 35 dB weaker than the band was. The noise
+    beside the tone tells the two apart: the band is cut out before the filter and counts as silence.
+    """
+    LEARN, FALL, WIDTH = 0, 0.992, 1.1
+    QUIET = 40                                   # hops without the band that show the radio is transmitting
 
     def __init__(self, emit, tone=600.0, wpm=20):
         self.speed = wpm
@@ -260,7 +269,77 @@ class Keyer(Cw):
     def reset(self):
         super().reset()
         self.locked = True
+        self.letter_gaps = deque(maxlen=12)
+        self.raw, self.look, self.side = np.zeros(0), np.zeros(200, complex), Mixer()
+        self.past = deque(maxlen=600)            # samples and noise beside the tone, for each hop
+        self.fresh = 0                           # how many of them were not decoded yet
+        self.band = 0.0                          # the band's noise level, once a transmission has shown it
+        self.quiet = deque(maxlen=400)           # noise beside the tone without the band
         self.set_speed(self.speed)
+
+    def feed(self, x):
+        self.raw = np.concatenate((self.raw, x))
+        k = len(self.raw) // self.HOP
+        if not k:
+            return
+        x, self.raw = self.raw[:k * self.HOP], self.raw[k * self.HOP:]
+        z = np.concatenate((self.look, self.side(x, self.tone)))           # 200 samples from before, then x
+        self.look = z[-200:]
+        c = np.concatenate(([0], np.cumsum(z)))
+        tone = (c[100:] - c[:-100]) / 100
+        rest = np.concatenate(([0], np.cumsum(np.abs(z[50:-49] - tone) ** 2)))
+        end = np.arange(1, k + 1) * self.HOP + 101
+        beside = np.sqrt((rest[end] - rest[end - 100]) / 100)
+        tone = np.abs(tone[end - 51])
+        noisy = np.where(beside > tone * 2, beside, 0.0)                   # not the edges of a strong tone
+        self.past.extend(zip(x.reshape(k, self.HOP), beside, noisy))
+        self.fresh += k
+        if not self.band and len(self.past) >= 200 + self.QUIET:
+            b = np.array([p[2] for p in self.past])
+            level = float(np.percentile(b[:-self.QUIET], 40))              # 0 if a tone was there most of the time
+            now = np.array([p[1] for p in self.past])[-self.QUIET:]
+            if level > 1e-5 and now.max() < level * 0.3:                   # less is digital silence, not a band
+                self.band = level
+                self.quiet.clear()
+                self.quiet.extend(now)
+                since = int(np.flatnonzero(b > level * 0.3)[-1]) + 1
+                self.count -= len(b) - since - self.fresh                  # hear the beginning again
+                self.fresh = len(b) - since
+                self.buf = np.zeros(self.SPAN, complex)
+                self.hist.clear()
+                self.peak, self.on, self.run, self.last_mark = 0.0, False, 0, 0
+                self.code.clear()
+        # the last two wait: the band may begin right after them
+        n = min(self.fresh, len(self.past)) - 2
+        if n <= 0:
+            return
+        self.fresh = 2
+        part = list(self.past)[-n - 4:]
+        old = len(part) - n - 2                                            # up to two from before, already heard
+        cut = np.zeros(len(part), bool)
+        if self.band:
+            limit = min(self.band * 0.3, 3 * float(np.median(self.quiet)))
+            cut = np.array([p[2] for p in part]) > limit
+            cut = np.convolve(cut, np.ones(5), "same") > 0                 # and what is next to it
+        heard = slice(old, old + n)
+        self.quiet.extend(p[1] for p, c in zip(part[heard], cut[heard]) if not c)
+        super().feed(np.concatenate([p[0] * (not c) for p, c in zip(part[heard], cut[heard])]))
+
+    def noise(self, n):
+        """What the noise beside the tone gives behind a filter of n samples: right even during a first long dash."""
+        return 0.5 * float(np.median(self.quiet)) * math.sqrt(1.5 / n) if self.quiet else 0.0
+
+    def end_gap(self, d):
+        follows = self.last_mark
+        super().end_gap(d)
+        if follows and self.unit * 2 < d < self.unit * 6:
+            self.letter_gaps.append(d)
+
+    def word_gap(self):
+        """By hand the letters are often further apart than the ideal 3 units, so follow the operator."""
+        if len(self.letter_gaps) < 2:
+            return self.unit * 5
+        return min(max(1.6 * float(np.median(self.letter_gaps)), self.unit * 5), self.unit * 7.5)
 
     def afc(self):
         pass
@@ -272,7 +351,7 @@ class Keyer(Cw):
         u, g = self.unit, self.run
         if self.code and g > u * 2:
             self.flush()
-        if not self.spaced and g > u * 5:
+        if not self.spaced and g > self.word_gap():
             self.spaced = True
             self.emit(" ")
 

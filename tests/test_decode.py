@@ -285,7 +285,42 @@ def test_own_sending_from_the_first_letter(wpm):
     assert "".join(out).strip() == OWN
 
 
-def test_break_in_station_and_operator_take_turns():
+def by_hand(text, unit, amp, letter, word):
+    """Keying with an operator's wide spaces, in units; 600 Hz."""
+    from ft710panel.codes import MORSE
+    code = {v: k for k, v in MORSE.items()}
+    n, parts = int(unit * decode.RATE), []
+    for w in text.split():
+        for ch in w:
+            for e in code[ch]:
+                parts += [np.ones(n * (3 if e == "-" else 1)), np.zeros(n)]
+            parts.append(np.zeros(int(n * (letter - 1))))
+        parts.append(np.zeros(int(n * (word - letter))))
+    k = np.convolve(np.concatenate(parts), np.hanning(40) / np.hanning(40).sum(), "same")
+    return amp * k * np.sin(2 * np.pi * 600 / decode.RATE * np.arange(len(k)))
+
+
+@pytest.mark.parametrize("wpm", (12, 18, 28))
+def test_faint_sidetone_after_a_loud_band(wpm):
+    """Measured on the radio: noise 2.4e-4 and sidetone about 1.8e-4 while sending, the band 35 dB above that."""
+    rng, u = np.random.default_rng(3), 1.2 / wpm
+    band = lambda sec: rng.normal(0, 0.0145, int(sec * decode.RATE))
+    out, at = [], [0]
+    k = decode.Keyer(lambda c: out.append((c, at[0])), 600, wpm)
+    turns = []
+    for _ in range(3):
+        sent = by_hand("TEST DE W1AW", u, 1.8e-4, 4.6, 8.2)
+        for loud, x in ((True, band(6)), (False, sent + rng.normal(0, 2.4e-4, len(sent)))):
+            out.clear()
+            for i in range(0, len(x), 400):
+                k.feed(x[i:i + 400])
+            if not loud:
+                turns.append("".join(c for c, _ in out))
+    assert all(t.replace(" ", "").endswith("TESTDEW1AW") for t in turns), turns
+    assert all(t.strip().endswith("DE W1AW") for t in turns), turns
+
+
+def test_break_in_station_and_operator_take_turns(ui):  # noqa: F811
     """The whole path in real time: receive, send with break-in, receive again."""
     from ft710panel import cat, panel
     w = panel.Panel(lambda c: None)
