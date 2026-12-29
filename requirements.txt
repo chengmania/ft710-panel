@@ -1,0 +1,5 @@
+PySide6-Essentials
+numpy
+pyserial
+libusb-package; sys_platform == "win32"
+sounddevice; sys_platform == "win32"

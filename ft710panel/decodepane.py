@@ -2,17 +2,22 @@
 
 SPDX-License-Identifier: GPL-3.0-or-later
 """
+import math
 import time
+from collections import deque
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainterPath, QPen
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QLinearGradient, QPainterPath, QPen
 
+from .render import EDGE, WF_LUT
 from .signals import cw_time
 
 RX, SENT, BLUE, GREY = QColor("#e4ece4"), QColor("#f0b428"), QColor("#8f8fff"), QColor("#9a9a9a")
 BY_MODE = {"3": "CW", "7": "CW", "6": "RTTY", "9": "RTTY", "E": "PSK31"}
-LINES, TOP_HZ = 4, 3000
+LINES, TOP_HZ, BIN = 4, 3000, 8000 / 2048
+WIDTH = {"CW": 700, "RTTY": 1000, "PSK31": 2400}        # Hz shown, around the radio's own tone
+SLACK = 0.35                                 # s, uncertainty of the radio's transmit state
 
 
 def wrap(log, width):
@@ -41,7 +46,10 @@ class DecodePane:
         self.dec_kind, self.dec_tone, self.dec_rev = "CW", None, False
         self.dec_info, self.dec_msg = None, ""
         self.log, self.log_scroll = [], 0
-        self.tx_until, self.was_tx = 0.0, False
+        self.tx_from = self.tx_until = 0.0       # when the radio last transmitted
+        self.own = deque(maxlen=60)              # own sending, not yet known to be on the air
+        self.rows = deque(maxlen=60)             # audio spectra, newest first
+        self.seek_at = 0.0
         self.typing = ""                         # rest of a message this program is sending
         self.type_timer = QTimer(self, singleShot=True)
         self.type_timer.timeout.connect(self.type_next)
@@ -68,7 +76,10 @@ class DecodePane:
     def tune_decoder(self):
         if self.decoder:
             tone = self.dec_tone if self.dec_tone is not None else self.auto_tone()
-            self.decoder.tune(self.dec_kind, float(tone), self.dec_kind == "RTTY" and self.mark_high())
+            self.decoder.tune(self.dec_kind, float(tone), self.dec_kind == "RTTY" and self.mark_high(),
+                              self.dec_tone is not None)
+            wpm = self.st.num("KS")              # only the radio's keyer runs at that speed, a straight key does not
+            self.decoder.keyer = (300.0 + 10 * self.st.num("KP", 30), wpm if self.st.get("KR") == "1" else 0)
             if self.multi == 2:
                 self.decoder.active.set()
             else:
@@ -78,6 +89,7 @@ class DecodePane:
         if kind != self.dec_kind:
             self.dec_kind, self.dec_tone, self.dec_rev = kind, None, False
         self.tune_decoder()
+        self.rows.clear()
         self.update()
 
     def pick_tone(self, hz):
@@ -91,20 +103,44 @@ class DecodePane:
         if mode and mode != old.get("MD0"):
             self.dec_tone, self.dec_rev = None, False
             self.dec_kind = BY_MODE.get(mode, self.dec_kind)
-        tx = st.get("TX", "0") != "0"
-        if tx:
-            self.tx_until = time.time() + 0.8    # decoding lags a little
-        if tx != self.was_tx:
-            self.was_tx = tx
-            if self.decoder:
-                self.decoder.restart()           # other levels, other speed
+        now = time.time()
+        if st.get("TX", "0") != "0":
+            if now > self.tx_until:
+                self.tx_from = now - SLACK
+            self.tx_until = math.inf             # until the radio reports receiving
+        elif self.tx_until == math.inf:
+            self.tx_until = now + SLACK
+        self.show_own()
+        if self.decoder:
+            # with break-in the radio returns to receive between words: that is still one transmission
+            self.decoder.tx_until = self.tx_until + 0.4
         self.tune_decoder()
+
+    def on_air(self):
+        return time.time() < self.tx_until + 0.4
 
     # ---- text ----------------------------------------------------------------------
     def set_text(self, s):
-        """Text from the decoder."""
-        if not self.typing:                      # our own message is shown from its text instead
-            self.add_text(s, time.time() < self.tx_until)
+        """Text from the receive decoder."""
+        if self.dec_kind != "CW":
+            self.add_text(s, time.time() < self.tx_until + 0.5)
+        elif not self.on_air() and not self.typing:
+            self.add_text(s, False)
+
+    def set_sent(self, s, began):
+        """Text from the decoder for one's own sending. It counts only if the radio transmitted then."""
+        self.own.append((s, began))
+        self.show_own()
+
+    def show_own(self):
+        while self.own:
+            s, began = self.own[0]
+            if self.tx_from <= began <= self.tx_until:
+                if not self.typing:              # a message of this program is shown from its text instead
+                    self.add_text(s, True)
+            elif time.time() - began < 1.5:
+                return                           # the radio's state may still arrive
+            self.own.popleft()
 
     def add_text(self, s, sent):
         for ch in s.replace("\r", "\n"):
@@ -135,13 +171,57 @@ class DecodePane:
 
     def clear_text(self):
         self.log.clear()
+        self.own.clear()
         self.log_scroll = 0
         self.update()
 
     def set_audio(self, info):
         self.dec_info = info
+        self.rows.appendleft(info[0])
+        if self.seek_at and time.time() > self.seek_at:
+            self.seek_at = 0.0
+            hz = self.strongest(self.auto_tone(), 250)
+            if hz and self.dec_kind == "CW" and self.dec_tone is None:
+                self.pick_tone(hz)
         if self.multi == 2 and not self.fr:      # otherwise the scope's sweeps repaint
             self.update()
+
+    def strongest(self, hz, reach, need=8):
+        """The signal nearest in strength and place: its tone in Hz, or None if there is only noise."""
+        if not self.rows:
+            return None
+        db = np.array(self.rows)                 # keyed signals come and go: mostly the loud moments count
+        a = (np.percentile(db, 85, axis=0) + db.mean(0)) / 2
+        if self.dec_kind == "RTTY":              # two tones, one shift apart
+            k = round(85 / BIN)
+            two = np.full_like(a, a.min())
+            two[k:-k] = np.minimum(a[2 * k:], a[:-2 * k])
+            a = two
+        elif self.dec_kind == "PSK31":           # as wide as its two tones
+            a = np.convolve(a, np.ones(9) / 9, "same")
+        f = np.arange(len(a)) * BIN
+        m = np.abs(f - hz) <= reach
+        if not m.any() or a[m].max() < np.median(a[np.abs(f - hz) <= max(reach, 300)]) + need:
+            return None
+        i = int(np.argmax(np.where(m, a, -999)))
+        return float(f[i])
+
+    def scope_clicked(self, hz):
+        """The nearest signal on the scope, for the narrow modes; then find its exact tone in the audio."""
+        if self.st.get("MD0") not in ("3", "7") or not self.img.rows:
+            return hz
+        a = np.max(list(self.img.rows)[:12], axis=0)
+        i = round(self.fr.index_of(hz)) - EDGE
+        lo, hi = max(i - 6, 0), min(i + 7, len(a))
+        if lo >= hi:
+            return hz
+        j = lo + int(np.argmax(a[lo:hi]))
+        if a[j] < np.median(a) + 0.08:
+            return hz
+        self.dec_tone, self.seek_at = None, time.time() + 1.5
+        self.rows.clear()
+        self.tune_decoder()
+        return self.fr.freq_at(j + EDGE)
 
     def set_audio_status(self, ok, msg):
         self.dec_msg = msg
@@ -151,18 +231,20 @@ class DecodePane:
 
     # ---- drawing ---------------------------------------------------------------------
     def draw_decode(self, r):
-        self.draw_audio(QRectF(r.x(), r.y(), 246, r.height()))
-        x = r.x() + 254
-        keys = [("CW", 58), ("RTTY", 62), ("PSK31", 66)]
+        self.draw_audio(QRectF(r.x(), r.y(), 384, r.height()))
+        x = r.x() + 392
+        keys = [("CW", 42), ("RTTY", 48), ("PSK31", 54)]
         for name, w in keys:
             self.small_key(QRectF(x, r.y(), w, 22), name, name == self.dec_kind, lambda n=name: self.pick_decoder(n))
             x += w + 4
         if self.dec_kind == "RTTY":
-            self.small_key(QRectF(x, r.y(), 50, 22), "REV", self.dec_rev, self.flip_rtty)
-        self.small_key(QRectF(r.right() - 62, r.y(), 62, 22), "CLEAR", False, self.clear_text)
+            self.small_key(QRectF(x, r.y(), 40, 22), "REV", self.dec_rev, self.flip_rtty)
+        self.small_key(QRectF(r.right() - 54, r.y(), 54, 22), "CLEAR", False, self.clear_text)
         label = self.dec_info[2] if self.dec_info else ""
-        self.text(QRectF(r.right() - 230, r.y(), 160, 22), label, BLUE, 14, align=Qt.AlignmentFlag.AlignCenter)
-        box = QRectF(r.x() + 254, r.y() + 26, r.width() - 254, r.height() - 26)
+        if self.dec_kind == "CW" and self.on_air():
+            label = f"SENDING {self.st.num('KS')}"
+        self.text(QRectF(r.right() - 146, r.y(), 88, 22), label, BLUE, 14, align=Qt.AlignmentFlag.AlignCenter)
+        box = QRectF(r.x() + 392, r.y() + 26, r.width() - 392, r.height() - 26)
         p = self.p
         p.setPen(QPen(QColor("#2c2c2c"), 1))
         p.setBrush(QColor("#080a08"))
@@ -188,7 +270,7 @@ class DecodePane:
         if self.dec_msg:
             self.text(box, "SOUND: " + self.dec_msg, GREY, 14)
         elif not self.log:
-            self.text(box, "Click a signal in the audio spectrum to decode it", GREY, 14, bold=False)
+            self.text(box, "Click a signal on the left to decode it", GREY, 14, bold=False)
         self.hit(box, None, self.scroll_text)
 
     def scroll_text(self, n):
@@ -210,35 +292,58 @@ class DecodePane:
         self.text(r, label, SENT if on else RX, 13)
         self.hit(r, fn)
 
+    def view(self):
+        """Lowest and highest tone shown."""
+        mid = self.auto_tone()
+        w = WIDTH[self.dec_kind]
+        lo = min(max(0.0, mid - w / 2), TOP_HZ - w)
+        return lo, lo + w
+
     def draw_audio(self, r):
         p = self.p
+        tone = self.dec_tone if self.dec_tone is not None else self.auto_tone()
+        info = self.dec_info
+        # the decoder's own fine tuning, once it has heard about the latest choice
+        if info and info[3][0] == self.dec_kind and abs(info[3][1] - tone) < 1:
+            tone = info[1]
         self.text(QRectF(r.x() + 4, r.y(), 160, 16), "DECODE  " + self.dec_kind, BLUE, 13,
                   align=Qt.AlignmentFlag.AlignLeft)
-        tone = self.dec_info[1] if self.dec_info else self.dec_tone or self.auto_tone()
         self.text(QRectF(r.right() - 84, r.y(), 80, 16), f"{tone:.0f} Hz", BLUE, 13, align=Qt.AlignmentFlag.AlignRight)
         g = r.adjusted(1, 18, -1, -14)
-        self.grid(g, 6, 4)
+        lo, hi = self.view()
+        self.audio_rect, self.audio_view = g, (lo, hi)
 
         def x(hz):
-            return g.x() + hz / TOP_HZ * g.width()
-        if self.dec_info:
-            db = self.dec_info[0]
-            lo = float(np.percentile(db, 40))
-            v = np.clip((db - lo + 4) / 50, 0, 1)
-            path = QPainterPath(QPointF(g.x(), g.bottom()))
-            for i in range(0, len(v) - 2, 3):
-                path.lineTo(g.x() + i / (len(v) - 1) * g.width(), g.bottom() - float(v[i:i + 3].max()) * g.height())
-            path.lineTo(g.right(), g.bottom())
-            p.fillPath(path, QBrush(BLUE))
-        p.setPen(QPen(QColor("#ff3030"), 1.4))
+            return g.x() + (hz - lo) / (hi - lo) * g.width()
+        p.fillRect(g, QColor("#04040c"))
+        if self.rows:
+            w, h, n = 380, len(self.rows), self.rows.maxlen
+            at = np.linspace(lo, hi, w) / BIN
+            db = np.array([np.interp(at, np.arange(len(a)), a) for a in self.rows])
+            base = float(np.percentile(db, 40))
+            lev = np.zeros((n, w))
+            lev[:h] = np.clip((db - base - 3) / 42, 0, 1)
+            pic = WF_LUT[(lev * 255).astype(np.uint8)]
+            p.drawImage(g, QImage(pic.tobytes(), w, n, w * 4, QImage.Format.Format_RGB32))
+            line = QPainterPath()                # the signal of this moment on top of its history
+            for i in range(0, w, 2):
+                q = QPointF(g.x() + i / (w - 1) * g.width(), g.bottom() - float(lev[:2, i:i + 2].max()) * g.height() * 0.9)
+                line.lineTo(q) if i else line.moveTo(q)
+            p.setPen(QPen(QColor("#d0d0ff"), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(line)
+        p.setPen(QPen(QColor("#ff3030"), 1.6))
         for off in {"CW": (0,), "RTTY": (-85, 85), "PSK31": (-16, 16)}[self.dec_kind]:
             p.drawLine(QPointF(x(tone + off), g.y()), QPointF(x(tone + off), g.bottom()))
-        for k in range(4):
-            lx = min(max(x(k * 1000), g.x() + 6), g.right() - 10)
-            self.text(QRectF(lx - 20, g.bottom(), 40, 13), f"{k}k" if k else "0", GREY, 10, bold=False)
-        self.audio_rect = g
+        step = 100 if hi - lo <= 1000 else 500
+        for f in range(int(-(-lo // step) * step), int(hi) + 1, step):
+            lx = min(max(x(f), g.x() + 14), g.right() - 14)
+            self.text(QRectF(lx - 20, g.bottom(), 40, 13), str(f), GREY, 10, bold=False)
         self.hit(r, self.click_audio, lambda n: self.pick_tone(tone + 5 * n))
 
     def click_audio(self):
-        g = self.audio_rect
-        self.pick_tone((self.press_at.x() - g.x()) / g.width() * TOP_HZ)
+        """Take the signal under or next to the pointer; if there is none, exactly that place."""
+        g, (lo, hi) = self.audio_rect, self.audio_view
+        per = (hi - lo) / g.width()
+        hz = lo + (self.press_at.x() - g.x()) * per
+        self.pick_tone(self.strongest(hz, 14 * per) or hz)

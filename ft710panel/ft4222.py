@@ -6,6 +6,7 @@ The vendor request numbers follow flashprog's ft4222_spi.c
 FT-710 (24 MHz / 64, clock idle high, leading edge) follow wfview (GPL-3.0).
 """
 import ctypes as C
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 VID, PID = 0x0403, 0x601C
@@ -20,6 +21,7 @@ SPI_CLK_IDLE, SPI_CAPTURE, SPI_CS_MASK = 0x45, 0x46, 0x48
 SPI_RESET_TRANSACTION, SPI_RESET = 0x49, 0x4A
 
 ERR_ACCESS, ERR_NO_DEVICE, ERR_BUSY, ERR_TIMEOUT = -3, -4, -6, -7
+ERR_NOT_FOUND, ERR_NOT_SUPPORTED = -5, -12
 
 
 class ScopeUsbError(Exception):
@@ -32,10 +34,17 @@ def strip_status(raw: bytes, packet: int = 64) -> bytes:
 
 
 def _load():
-    try:
-        lib = C.CDLL("libusb-1.0.so.0")
-    except OSError as e:
-        raise ScopeUsbError("libusb-1.0 is missing (sudo apt install libusb-1.0-0)") from e
+    if sys.platform == "win32":
+        try:
+            import libusb_package
+            lib = C.CDLL(str(libusb_package.get_library_path()))
+        except (ImportError, OSError) as e:
+            raise ScopeUsbError("libusb is missing (pip install libusb-package)") from e
+    else:
+        try:
+            lib = C.CDLL("libusb-1.0.so.0")
+        except OSError as e:
+            raise ScopeUsbError("libusb-1.0 is missing (sudo apt install libusb-1.0-0)") from e
     P, u8, u16, u32, i = C.c_void_p, C.c_uint8, C.c_uint16, C.c_uint, C.c_int
     lib.libusb_init.argtypes = [C.POINTER(P)]
     lib.libusb_exit.argtypes = [P]
@@ -81,6 +90,8 @@ class FT4222:
             return rc
         if rc == ERR_ACCESS:
             raise ScopeUsbError("No permission for the scope USB device: install the udev rule (see README)")
+        if sys.platform == "win32" and rc in (ERR_NOT_FOUND, ERR_NOT_SUPPORTED):
+            raise ScopeUsbError("The scope's USB device needs the WinUSB driver (see INSTALL)")
         if rc == ERR_BUSY:
             raise ScopeUsbError("Scope USB device is in use by another program")
         if rc == ERR_NO_DEVICE:

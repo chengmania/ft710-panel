@@ -1,0 +1,92 @@
+# FT-710 Panel manual
+
+How to install it: [INSTALL.md](../INSTALL.md). Short introduction: [README](../README.md).
+
+## Layout
+
+Needle gauges (S, PO, ALC, COMP, ID, VDD) | the radio's screen, with S and SWR above the scope | MODE, DNR, FUNC and STEP/DSP knobs | main dial |
+SPLIT, CLAR, ZIN/SPOT, QMB, V/M, M▸V, RF GAIN/SQL and AF GAIN sliders
+
+- **Knobs:** drag around them or scroll. Press FUNC for the function screen; press STEP/DSP for the next one, hold it
+  to reset that function.
+- **DSP keys:** the first press selects; pressing NOTCH, CONTOUR or APF again turns it on or off. A green dot
+  means it is in use. APF is CW only. Hold DSP RESET to reset them all.
+- **DNR:** press for on/off, scroll for the level, hold for a level menu.
+- **Dial steps** follow the manual: SSB/CW 20 Hz, data 10 Hz, AM/FM 100 Hz; FINE and FAST change them. 200 steps
+  per turn.
+- FUNC and the DSP selection are shared with the real knobs. STEP is not: CAT cannot select it.
+- The main dial leads while you turn it; the radio follows within a few hundredths of a second.
+- **SPLIT** on/off. **CLAR** steps OFF, RX, TX, RXTX; while it is on the main dial moves the offset; hold to clear it.
+- **ZIN/SPOT** (CW): press to zero in, hold for the spot tone. **QMB:** press to recall, hold to store.
+- **V/M** switches between VFO and memories; the STEP knob then picks the channel (MCH). **M▸V** copies the memory to
+  the main VFO, hold for the sub VFO.
+- **Sliders:** drag the thumb or scroll. A click beside the thumb moves it 5 %, so the volume never jumps.
+- SPLIT and CLAR TX transmit nothing, but they do change where the radio transmits when you key it.
+- **FUNC screen:** the radio's functions except COLOR (it only changes the radio's own screen), plus MESSAGE, RECORD (to the radio's SD card), TXW, AESS and AESS-CF.
+  PLAY is grey: Yaesu has no CAT command for it. MIC GAIN is not available in CW.
+- **LOCK, FINE/FAST and FLYWHEEL** are below the dial. With FLYWHEEL on, flick the dial and let go to keep it
+  turning; any click stops it.
+- **SPEED:** the radio sends about 11 sweeps a second at every setting. FAST3 shows them all; FAST2, FAST1, SLOW2 and
+  SLOW1 combine 2, 4, 6 and 10 into one row.
+- PO, SWR, ALC and COMP show values only while the radio transmits.
+
+## Controls
+
+- Click the scope to tune there; wheel over it tunes in steps.
+- Wheel over a frequency digit changes that digit. Click it, or just type, for direct entry in MHz.
+- Click the mode, ATT, IPO, DNF, AGC, filter or LEVEL areas to change them. Wheel works on the filter
+  width, LEVEL, AF, RF and SQL.
+- 3DSS, MULTI/DECODE and EXPAND change only this window. CENTER, SPAN and SPEED also change the radio.
+- Arrow keys: left/right 10 Hz, up/down 1 kHz. Esc closes pop-ups.
+
+## Decoder
+
+MULTI has three positions: off, the radio's own oscilloscope and AF-FFT, and the decoder.
+
+- It listens to the radio's USB sound device, which other programs can use at the same time. It recognises that
+  device by its USB hub and never listens to another one, such as a microphone.
+- It follows the radio's mode: CW, RTTY (45 baud, 170 Hz) or PSK31, at the radio's own pitch. The keys choose
+  another decoder. REV inverts RTTY.
+- The picture on the left is the audio of the last seconds. Click on or near a signal to decode it, scroll there to
+  fine-tune. In CW, a click on the scope tunes to the nearest signal and then finds its tone.
+- White text is received, amber text was sent. While the radio transmits CW, a second decoder follows your own sending
+  at the keyer's exact speed and pitch. It needs the radio's sidetone in the USB audio. Scroll the text to look back.
+
+## Transmitting
+
+The panel's own buttons can only send commands on an allow-list (`ft710panel/cat.py`), and none of them keys the radio.
+Two things can make it transmit:
+
+- a message key (FUNC > MESSAGE) while BK-IN is ON, as on the radio. STOP ends the message.
+- another program that is connected as described below. The transmission lasts until that program ends it; there is no time
+  limit here, but the radio has its own (TX TIME OUT TIMER in its menu).
+
+The screen shows a red bar while the radio transmits. Closing the window ends both kinds of transmission.
+
+## Other programs
+
+The panel answers like flrig (port 12345) and like Hamlib's `rigctld` (port 4532), on this computer only. Several programs
+can be connected at the same time. They can read and set frequency, mode, filter width and split, and key the radio.
+
+`--flrig-port N` and `--hamlib-port N` choose other ports; 0 turns one off. With `--demo` both are off.
+Not supported: tuning the antenna tuner, and sending CW or RTTY text through flrig's keyer.
+
+## Scope test
+
+    .venv/bin/python -m ft710panel.probe 5
+
+## Tests
+
+    .venv/bin/python -m pip install pytest
+    .venv/bin/python -m pytest -q
+
+## Protocol notes
+
+- CAT PR0/PR1 (processor, mic EQ): 0 is off and 1 is on, not 1/2 as in the manual. PR01 resets the level to 50;
+  PLnnn also turns the processor on. AS1 (AESS) rounds down to steps of 5. TS (TXW) needs split.
+- CAT SS00 (SPEED) does not change the stream; bits 4-7 of status byte 33 repeat the setting.
+- The scope is an FT4222H (0403:601c) used as SPI master at 24 MHz / 64, clock idle high. It delivers
+  4096-byte frames ending in `ff 01 ee 01`, about 11 per second. The chip must be read while dummy bytes
+  are being written, or it stalls.
+- Measured on a real radio: 790 of the 850 points cover the span (points 30 to 820). In CURSOR and FIX
+  modes, status bytes 144-147 hold the window's start frequency. FIX keeps its own span setting.

@@ -30,11 +30,14 @@ class Cw:
     HOP = 40                                     # one envelope value every 5 ms
     SPAN = 800                                   # longest filter, 100 ms
     PULL = 70                                    # Hz the automatic tuning may move from the chosen tone
+    LEARN = 100
+    WIDTH = 0.8                                  # filter length in dots
 
     def __init__(self, emit, tone=600.0):
         self.emit = emit
         self.mix, self.buf = Mixer(), np.zeros(0, complex)
         self.recent = np.zeros(4096)
+        self.count = self.began = 0              # envelope values so far, and at the start of this letter
         self.set_tone(tone)
         self.dit = 12.0                          # 20 WPM, in hops
         self.reset()
@@ -54,6 +57,13 @@ class Cw:
         self.code, self.spaced = [], True
         self.since_afc = 0
 
+    def resume(self):
+        """After one's own transmission: perhaps another station, but the noise is still the same."""
+        hist, floor = self.hist, self.floor
+        self.reset()
+        self.hist, self.floor = hist, floor
+        self.buf = np.zeros(0, complex)
+
     @property
     def wpm(self):
         return 1.2 / (self.unit * self.HOP / RATE)
@@ -69,7 +79,7 @@ class Cw:
             self.afc()
         self.buf = np.concatenate((self.buf, self.mix(x, self.tone)))
         dit = self.dit if self.locked else min(self.dit, 9)              # speed unknown: allow for a fast sender
-        n = int(min(max(dit * self.HOP * 0.8, 100), self.SPAN))          # filter length follows the speed
+        n = int(min(max(dit * self.HOP * self.WIDTH, 100), self.SPAN))          # filter length follows the speed
         w = np.hanning(n + 2)[1:-1]
         k = (len(self.buf) - self.SPAN) // self.HOP
         if k <= 0:
@@ -78,11 +88,14 @@ class Cw:
         env = np.abs(np.lib.stride_tricks.sliding_window_view(self.buf, n)[idx] @ w) / w.sum()
         self.buf = self.buf[k * self.HOP:]
         self.hist.extend(env)
-        # 20th percentile: in the gaps while someone sends, in the noise otherwise
-        self.floor = float(np.percentile(self.hist, 20))
-        if len(self.hist) > 100:                             # half a second to learn the noise level first
+        self.floor = self.noise(n)
+        if len(self.hist) > self.LEARN:                           # half a second to learn the noise level first
             for e in env:
                 self.step(float(e))
+
+    def noise(self, n):
+        """The 20th percentile: in the gaps while someone sends, in the noise otherwise."""
+        return float(np.percentile(self.hist, 20))
 
     def afc(self):
         if not self.peak or self.peak < self.floor * 8:
@@ -95,9 +108,15 @@ class Cw:
         best = float(f[m][np.argmax(p[m])])
         self.tone += 0.4 * (best - self.tone)
 
+    DEPTH = 0.35                                 # a mark is at least this part of the recent peak
+    FALL = 0.995                                 # the peak level halves in about 0.7 s, to follow fading
+
     def step(self, e):
-        self.peak = max(e, self.peak * 0.9975)               # falls to half in about 1.4 s
-        thr = max(self.peak * 0.5, self.floor * 6)
+        self.count += 1
+        self.peak = max(e, self.peak * self.FALL)
+        # follow a fading signal deeper, but not where it would stretch very short dots
+        depth = self.DEPTH if self.locked and self.dit >= 6.5 else 0.5
+        thr = max(self.peak * depth, self.floor * 6)
         on = e > thr
         if on == self.on:
             self.run += 1
@@ -126,6 +145,8 @@ class Cw:
     def end_mark(self, d):
         self.last_mark = d
         if self.locked:
+            if not self.code:
+                self.began = self.count - d
             self.marks.append(d)
             self.code.append(d)
 
@@ -174,7 +195,7 @@ class Cw:
         self.gaps.extend(g for _, g in seq if g < 60)
         self.dit = 0
         self.learn()
-        if self.misfit(seq) > self.FIT:                      # not Morse at this speed: bits of noise or other stations
+        if self.unit < 3.5 or self.misfit(seq) > self.FIT:                      # not Morse at this speed: bits of noise or other stations
             self.dit = before
             if len(seq) >= 8:
                 del seq[0]
@@ -228,6 +249,118 @@ class Cw:
         self.code.clear()
         self.spaced = False
         self.emit(MORSE.get(sym, "*" if len(sym) < 8 else ""))
+
+
+class Keyer(Cw):
+    """The operator's own sending: tone and speed are known from the radio's keyer, so nothing is guessed.
+
+    The radio mutes the band when it transmits, and its sidetone can be 35 dB weaker than the band was. The noise
+    beside the tone tells the two apart: the band is cut out before the filter and counts as silence.
+    """
+    LEARN, FALL, WIDTH, DEPTH = 0, 0.992, 1.1, 0.5
+    WAIT = 7                                     # hops
+    QUIET = 40                                   # hops without the band that show the radio is transmitting
+
+    def __init__(self, emit, tone=600.0, wpm=20):
+        self.speed = wpm
+        super().__init__(emit, tone)
+
+    def set_speed(self, wpm):
+        self.speed = wpm
+        self.dit = self.unit = 1.2 / wpm * RATE / self.HOP
+        self.cut = self.unit * 2
+
+    def reset(self):
+        super().reset()
+        self.locked = True
+        self.letter_gaps = deque(maxlen=12)
+        self.raw, self.look, self.side = np.zeros(0), np.zeros(200, complex), Mixer()
+        self.past = deque(maxlen=600)            # samples and noise beside the tone, for each hop
+        self.fresh = 0                           # how many of them were not decoded yet
+        self.band = 0.0                          # the band's noise level, once a transmission has shown it
+        self.quiet = deque(maxlen=400)           # noise beside the tone without the band
+        self.set_speed(self.speed)
+
+    def feed(self, x):
+        self.raw = np.concatenate((self.raw, x))
+        k = len(self.raw) // self.HOP
+        if not k:
+            return
+        x, self.raw = self.raw[:k * self.HOP], self.raw[k * self.HOP:]
+        z = np.concatenate((self.look, self.side(x, self.tone)))           # 200 samples from before, then x
+        self.look = z[-200:]
+        w = np.hanning(202)[1:-1] / np.hanning(202).sum()
+        z = np.lib.stride_tricks.sliding_window_view(z, 200)[self.HOP::self.HOP]
+        tone = np.abs(z @ w)
+        beside = np.sqrt(np.maximum(np.abs(z) ** 2 @ w - 2 * tone ** 2, 0))    # all power without the tone's
+        noisy = np.where(beside > tone * 2, beside, 0.0)                   # not the edges of a strong tone
+        self.past.extend(zip(x.reshape(k, self.HOP), beside, noisy, tone))
+        self.fresh += k
+        if not self.band and len(self.past) >= 200 + self.QUIET:
+            b = np.array([p[2] for p in self.past])
+            level = float(np.percentile(b[:-self.QUIET], 40))              # 0 if a tone was there most of the time
+            now = np.array([p[1] for p in self.past])[-self.QUIET:]
+            if level > 1e-5 and now.max() < level * 0.3:                   # less is digital silence, not a band
+                self.band = level
+                self.quiet.clear()
+                self.quiet.extend(now)
+                since = int(np.flatnonzero(b > level * 0.3)[-1]) + 1
+                self.count -= len(b) - since - self.fresh                  # hear the beginning again
+                self.fresh = len(b) - since
+                self.buf = np.zeros(self.SPAN, complex)
+                self.hist.clear()
+                self.peak, self.on, self.run, self.last_mark = 0.0, False, 0, 0
+                self.code.clear()
+        # the last few wait: whether it is the band shows only in what surrounds it
+        n = min(self.fresh, len(self.past)) - self.WAIT
+        if n <= 0:
+            return
+        self.fresh = self.WAIT
+        part = list(self.past)[-n - 2 * self.WAIT:]
+        old = len(part) - n - self.WAIT                                    # from before, already heard
+        cut = self.is_band(part) if self.band else np.zeros(len(part), bool)
+        heard = slice(old, old + n)
+        self.quiet.extend(p[1] for p, c in zip(part[heard], cut[heard]) if not c)
+        super().feed(np.concatenate([p[0] * (not c) for p, c in zip(part[heard], cut[heard])]))
+
+    def is_band(self, part):
+        """Which hops belong to the band. A strong tone's edges are noisy too, but have a clean tone around them."""
+        beside, noisy, tone = np.array([p[1:] for p in part]).T
+        clean = np.where(noisy == 0, tone, 0.0)
+        around = np.lib.stride_tricks.sliding_window_view(np.pad(clean, 5), 11)
+        tone = np.sort(around, axis=1)[:, -4]
+        limit = min(self.band * 0.3, 3 * float(np.median(self.quiet)))
+        return np.convolve((beside > limit) & (beside > tone), np.ones(5), "same") > 0
+
+    def noise(self, n):
+        """What the noise beside the tone gives behind a filter of n samples: right even during a first long dash."""
+        return 0.5 * float(np.median(self.quiet)) * math.sqrt(1.5 / n) if self.quiet else 0.0
+
+    def end_gap(self, d):
+        follows = self.last_mark
+        super().end_gap(d)
+        if follows and self.unit * 2 < d < self.unit * 6:
+            self.letter_gaps.append(d)
+
+    def word_gap(self):
+        """By hand the letters are often further apart than the ideal 3 units, so follow the operator."""
+        if len(self.letter_gaps) < 2:
+            return self.unit * 5
+        return min(max(1.6 * float(np.median(self.letter_gaps)), self.unit * 5), self.unit * 7.5)
+
+    def afc(self):
+        pass
+
+    def learn(self):
+        pass
+
+    def gap_grows(self):
+        u, g = self.unit, self.run
+        if self.code and g > u * 2:
+            self.flush()
+        if not self.spaced and g > self.word_gap():
+            self.spaced = True
+            self.emit(" ")
 
 
 class Rtty:

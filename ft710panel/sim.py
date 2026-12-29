@@ -95,6 +95,8 @@ class SimPort:
             r["MD0"] = r["MD1"] = r["MD0"] if (c == "AB") == (r["VS"] == "0") else r["MD1"]
         elif c in ("QI", "QR", "VM", "MA", "MB", "CH0", "CH1"):
             self.radio.memory(c)
+        elif c in ("TX0", "TX1"):
+            r["TX"] = c[2]
         elif c[:2] in ("KY", "PB") and ALLOWED.fullmatch(c):
             r["TX"] = "2" if c[-1] != "0" and r["BI"] == "1" else "0"
             if c[:2] == "PB":
