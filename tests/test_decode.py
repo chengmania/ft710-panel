@@ -320,6 +320,24 @@ def test_faint_sidetone_after_a_loud_band(wpm):
     assert all(t.strip().endswith("DE W1AW") for t in turns), turns
 
 
+@pytest.mark.parametrize("level", (1.8e-4, 3e-3, 0.1))
+def test_no_stray_letters_when_the_band_comes_and_goes(level):
+    """Slivers of the band must not look like dots, whether the sidetone is faint, middling or strong."""
+    rng, out = np.random.default_rng(8), []
+    k = decode.Keyer(out.append, 600, 18)
+    sent = by_hand("TEST W1AW", 1.2 / 18, level, 3, 7)
+    for turn in range(12):
+        n = int((3 + turn * 0.37) * decode.RATE)
+        x = np.concatenate((rng.normal(0, 0.0145, n), sent + rng.normal(0, 2.4e-4, len(sent))))
+        for i in range(0, len(x), 400):
+            k.feed(x[i:i + 400])
+        if turn == 0:                            # before the first transmission the band is not known yet
+            assert "".join(out).strip().endswith("TEST W1AW")
+            out.clear()
+    k.feed(rng.normal(0, 0.0145, 80000))
+    assert "".join(out).split() == ["TEST", "W1AW"] * 11
+
+
 def test_break_in_station_and_operator_take_turns(ui):  # noqa: F811
     """The whole path in real time: receive, send with break-in, receive again."""
     from ft710panel import cat, panel

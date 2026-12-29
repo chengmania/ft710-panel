@@ -255,6 +255,7 @@ class Keyer(Cw):
     beside the tone tells the two apart: the band is cut out before the filter and counts as silence.
     """
     LEARN, FALL, WIDTH = 0, 0.992, 1.1
+    WAIT = 7                                     # hops
     QUIET = 40                                   # hops without the band that show the radio is transmitting
 
     def __init__(self, emit, tone=600.0, wpm=20):
@@ -285,14 +286,12 @@ class Keyer(Cw):
         x, self.raw = self.raw[:k * self.HOP], self.raw[k * self.HOP:]
         z = np.concatenate((self.look, self.side(x, self.tone)))           # 200 samples from before, then x
         self.look = z[-200:]
-        c = np.concatenate(([0], np.cumsum(z)))
-        tone = (c[100:] - c[:-100]) / 100
-        rest = np.concatenate(([0], np.cumsum(np.abs(z[50:-49] - tone) ** 2)))
-        end = np.arange(1, k + 1) * self.HOP + 101
-        beside = np.sqrt((rest[end] - rest[end - 100]) / 100)
-        tone = np.abs(tone[end - 51])
+        w = np.hanning(202)[1:-1] / np.hanning(202).sum()
+        z = np.lib.stride_tricks.sliding_window_view(z, 200)[self.HOP::self.HOP]
+        tone = np.abs(z @ w)
+        beside = np.sqrt(np.maximum(np.abs(z) ** 2 @ w - 2 * tone ** 2, 0))    # all power without the tone's
         noisy = np.where(beside > tone * 2, beside, 0.0)                   # not the edges of a strong tone
-        self.past.extend(zip(x.reshape(k, self.HOP), beside, noisy))
+        self.past.extend(zip(x.reshape(k, self.HOP), beside, noisy, tone))
         self.fresh += k
         if not self.band and len(self.past) >= 200 + self.QUIET:
             b = np.array([p[2] for p in self.past])
@@ -309,21 +308,26 @@ class Keyer(Cw):
                 self.hist.clear()
                 self.peak, self.on, self.run, self.last_mark = 0.0, False, 0, 0
                 self.code.clear()
-        # the last two wait: the band may begin right after them
-        n = min(self.fresh, len(self.past)) - 2
+        # the last few wait: whether it is the band shows only in what surrounds it
+        n = min(self.fresh, len(self.past)) - self.WAIT
         if n <= 0:
             return
-        self.fresh = 2
-        part = list(self.past)[-n - 4:]
-        old = len(part) - n - 2                                            # up to two from before, already heard
-        cut = np.zeros(len(part), bool)
-        if self.band:
-            limit = min(self.band * 0.3, 3 * float(np.median(self.quiet)))
-            cut = np.array([p[2] for p in part]) > limit
-            cut = np.convolve(cut, np.ones(5), "same") > 0                 # and what is next to it
+        self.fresh = self.WAIT
+        part = list(self.past)[-n - 2 * self.WAIT:]
+        old = len(part) - n - self.WAIT                                    # from before, already heard
+        cut = self.is_band(part) if self.band else np.zeros(len(part), bool)
         heard = slice(old, old + n)
         self.quiet.extend(p[1] for p, c in zip(part[heard], cut[heard]) if not c)
         super().feed(np.concatenate([p[0] * (not c) for p, c in zip(part[heard], cut[heard])]))
+
+    def is_band(self, part):
+        """Which hops belong to the band. A strong tone's edges are noisy too, but have a clean tone around them."""
+        beside, noisy, tone = np.array([p[1:] for p in part]).T
+        clean = np.where(noisy == 0, tone, 0.0)
+        around = np.lib.stride_tricks.sliding_window_view(np.pad(clean, 5), 11)
+        tone = np.sort(around, axis=1)[:, -4]
+        limit = min(self.band * 0.3, 3 * float(np.median(self.quiet)))
+        return np.convolve((beside > limit) & (beside > tone), np.ones(5), "same") > 0
 
     def noise(self, n):
         """What the noise beside the tone gives behind a filter of n samples: right even during a first long dash."""
