@@ -108,12 +108,15 @@ class Cw:
         best = float(f[m][np.argmax(p[m])])
         self.tone += 0.4 * (best - self.tone)
 
-    FALL = 0.9975                                # the peak level halves in about 1.4 s
+    DEPTH = 0.35                                 # a mark is at least this part of the recent peak
+    FALL = 0.995                                 # the peak level halves in about 0.7 s, to follow fading
 
     def step(self, e):
         self.count += 1
         self.peak = max(e, self.peak * self.FALL)
-        thr = max(self.peak * 0.5, self.floor * 6)
+        # follow a fading signal deeper, but not where it would stretch very short dots
+        depth = self.DEPTH if self.locked and self.dit >= 6.5 else 0.5
+        thr = max(self.peak * depth, self.floor * 6)
         on = e > thr
         if on == self.on:
             self.run += 1
@@ -192,7 +195,7 @@ class Cw:
         self.gaps.extend(g for _, g in seq if g < 60)
         self.dit = 0
         self.learn()
-        if self.misfit(seq) > self.FIT:                      # not Morse at this speed: bits of noise or other stations
+        if self.unit < 3.5 or self.misfit(seq) > self.FIT:                      # not Morse at this speed: bits of noise or other stations
             self.dit = before
             if len(seq) >= 8:
                 del seq[0]
@@ -254,7 +257,7 @@ class Keyer(Cw):
     The radio mutes the band when it transmits, and its sidetone can be 35 dB weaker than the band was. The noise
     beside the tone tells the two apart: the band is cut out before the filter and counts as silence.
     """
-    LEARN, FALL, WIDTH = 0, 0.992, 1.1
+    LEARN, FALL, WIDTH, DEPTH = 0, 0.992, 1.1, 0.5
     WAIT = 7                                     # hops
     QUIET = 40                                   # hops without the band that show the radio is transmitting
 

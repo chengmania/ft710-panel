@@ -1,3 +1,4 @@
+import difflib
 import time
 
 import numpy as np
@@ -283,6 +284,19 @@ def test_own_sending_from_the_first_letter(wpm):
     for i in range(0, len(x), 400):
         k.feed(x[i:i + 400])
     assert "".join(out).strip() == OWN
+
+
+@pytest.mark.parametrize("wpm", (14, 23, 32))
+def test_cw_through_fading(wpm):
+    """18 dB up and down every 3 seconds, as heard on 80 m."""
+    run.snr = 40
+    text = "CQ CQ DE W1AW/4 W1AW/4 K " * 2
+    x = np.concatenate((np.zeros(8000), signals.cw(text, wpm, 600) * 0.3, np.zeros(8000)))
+    x *= 10 ** (-(9 + 9 * np.sin(2 * np.pi * 0.35 * np.arange(len(x)) / decode.RATE)) / 20)
+    x += np.random.default_rng(1).normal(0, 0.004, len(x))
+    got = run(decode.Cw, x, tone=600).replace(" ", "")
+    want = text.replace(" ", "")
+    assert difflib.SequenceMatcher(None, want, got, autojunk=False).ratio() > 0.9, got
 
 
 def by_hand(text, unit, amp, letter, word):
