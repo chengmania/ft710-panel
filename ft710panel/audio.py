@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 
 import numpy as np
 
@@ -75,24 +76,43 @@ class RadioAudio:
 
 class Decoder(threading.Thread):
     """Listens and decodes while switched on. Callbacks run on this thread."""
-    BLOCK = 800
+    BLOCK = 400
 
-    def __init__(self, opener, on_text, on_info, on_status):
+    def __init__(self, opener, on_text, on_info, on_status, on_sent=lambda s, began: None):
         super().__init__(daemon=True, name="decode")
         self.opener, self.on_text, self.on_info, self.on_status = opener, on_text, on_info, on_status
-        self.want = ("CW", 600.0, False, 0)          # kind, tone, mark high, restart counter
+        self.on_sent = on_sent                       # text and the time its first element began
+        self.want = ("CW", 600.0, False, False)      # kind, tone, mark high, chosen by hand
+        self.keyer = (600.0, 0)                      # pitch and speed of the radio's own keyer; 0: unknown
+        self.tx_until = 0.0                          # end of the radio's transmission, infinite while it lasts
         self.active, self.stop_flag = threading.Event(), threading.Event()
 
-    def tune(self, kind, tone, high=False):
-        if self.want[:3] != (kind, tone, high):
-            self.want = (kind, tone, high, self.want[3])
-
-    def restart(self):
-        self.want = (*self.want[:3], self.want[3] + 1)
+    def tune(self, kind, tone, high=False, by_hand=False):
+        self.want = (kind, tone, high, by_hand)
 
     def make(self, want):
         kind, tone, high, _ = want
         return decode.Rtty(self.on_text, tone, high) if kind == "RTTY" else decode.KINDS[kind](self.on_text, tone)
+
+    def retune(self, dec, have, want):
+        """Keep what is known about the signal for a small correction."""
+        if dec is None or have[0] != want[0] or have[2] != want[2]:
+            dec = self.make(want)
+        else:
+            far = abs(dec.tone - want[1]) > 20
+            dec.set_tone(want[1])
+            if far:
+                dec.reset()
+        if want[0] == "CW":                          # chosen by hand: do not wander off to a neighbour
+            dec.PULL = 25 if want[3] else decode.Cw.PULL
+        return dec
+
+    def own(self):
+        """Decoder for the operator's sending. It always listens; the panel shows its text while transmitting."""
+        def emit(s):
+            self.on_sent(s, time.time() - (k.count - k.began) * k.HOP / decode.RATE)
+        k = decode.Cw(emit, self.keyer[0]) if not self.keyer[1] else decode.Keyer(emit, *self.keyer)
+        return k
 
     def run(self):
         while not self.stop_flag.is_set():
@@ -102,18 +122,32 @@ class Decoder(threading.Thread):
             try:
                 src = self.opener()
                 self.on_status(True, "")
-                have, dec, recent, i = None, None, np.zeros(2048), 0
+                have, dec, own, keyer, was_tx = None, None, None, None, False
+                recent, i = np.zeros(2048), 0
                 while self.active.is_set() and not self.stop_flag.is_set():
                     x = src.read(self.BLOCK)
-                    if self.want != have:
-                        have = self.want
-                        dec = self.make(have)
-                    dec.feed(x)
+                    want = self.want
+                    if want != have:
+                        dec, have = self.retune(dec, have, want), want
+                    if have[0] == "CW":
+                        if self.keyer != keyer:
+                            keyer = self.keyer
+                            own = self.own()
+                        own.feed(x)
+                        if time.time() < self.tx_until:
+                            was_tx = True
+                        else:
+                            if was_tx:               # the other station again: other level, other speed
+                                was_tx = False
+                                dec.resume()
+                            dec.feed(x)
+                    else:
+                        dec.feed(x)
                     recent = np.concatenate((recent, x))[-2048:]
                     i += 1
                     if i % 2 == 0:
                         p = np.abs(np.fft.rfft(recent * np.hanning(2048)))[:769]        # 0-3 kHz
-                        self.on_info((20 * np.log10(p + 1e-6), dec.tone, dec.label()))
+                        self.on_info((20 * np.log10(p + 1e-6), dec.tone, dec.label(), have))
             except Exception as e:                   # no sound device, unplugged: report and retry
                 self.on_status(False, str(e))
                 self.stop_flag.wait(2)

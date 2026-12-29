@@ -777,7 +777,9 @@ class Panel(Controls, DecodePane, QWidget):
                 elif fn:
                     fn()
                 elif self.fr and self.fr.span and r == self.scope_rect:
-                    self.tune(tune_round(self.view_freq(r, q.x()), self.fr.span))
+                    hz = self.view_freq(r, q.x())
+                    near = self.scope_clicked(hz)
+                    self.tune(tune_round(hz, self.fr.span) if near == hz else round(near / 10) * 10)
                 return
 
     def wheelEvent(self, e):

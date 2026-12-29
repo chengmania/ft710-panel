@@ -70,7 +70,7 @@ def test_flrig_sets_and_reads_back_at_once(rig):
     assert wait(lambda: rig.radio.r["FB"] == "007100000", 3)
 
 
-@pytest.mark.parametrize("call", [("rig.set_ptt", 1), ("rig.set_verify_ptt", 1), ("rig.set_ptt_fast", 1), ("rig.tune",),
+@pytest.mark.parametrize("call", [("rig.tune",),
                                   ("rig.cwio_text", "TEST"), ("rig.fskio_text", "TEST"), ("rig.cat_string", "TX1;"),
                                   ("rig.set_vfo", 99e6), ("rig.set_vfo", -1.0), ("rig.set_mode", "WFM"), ("rig.set_vfo",)])
 def test_flrig_refuses(rig, call):
@@ -92,7 +92,6 @@ def test_hamlib(rig):
 
 
 def test_hamlib_refuses(rig):
-    assert ask(rig, "T 1", "T 3", "T 0") == ["RPRT -11", "RPRT -11", "RPRT 0"]
     assert ask(rig, "F 99000000", "F x", "F", "M WFM 0", "w TX1;", "b TEST", "\\send_morse TEST", "G TUNE") == \
         ["RPRT -1"] * 4 + ["RPRT -4"] * 4
     assert rig.radio.r["TX"] == "0" and ask(rig, "f") == ["7060000"]
@@ -149,4 +148,41 @@ def test_with_the_real_hamlib(rig, model):
                        input=lines, capture_output=True, text=True, timeout=25)
     assert "21070000" in p.stdout and "PKTUSB\n3000" in p.stdout
     assert wait(lambda: rig.radio.r["FA"] == "021070000", 3)
-    assert rig.radio.r["TX"] == "0" and "TX1" not in str(rig.radio.r)
+    assert p.stdout.count("t 0") == 1 and "t 1" in p.stdout and rig.radio.r["TX"] == "1"
+    rig.link.stop()                              # closing the program ends the transmission
+    assert rig.radio.r["TX"] == "0"
+
+
+@pytest.mark.parametrize("name", ["set_ptt", "set_ptt_fast", "set_verify_ptt"])
+def test_flrig_clients_key_the_radio(rig, name):
+    for on in (1, 0, 1, 0):
+        t = time.time()
+        getattr(rig.x.rig, name)(on)
+        assert time.time() - t < 0.4
+        assert rig.radio.r["TX"] == str(on)      # the radio has it when the call returns
+        for _ in range(8):                       # fldigi drops out of transmit if this ever wavers
+            assert rig.x.rig.get_ptt() == on
+            time.sleep(0.02)
+
+
+def test_transmission_lasts_until_the_client_ends_it(rig):
+    rig.x.rig.set_ptt(1)
+    time.sleep(3)
+    assert rig.radio.r["TX"] == "1" and rig.x.rig.get_ptt() == 1
+    assert ask(rig, "t", "T 0", "t", "T 1", "t", "T 0") == ["1", "RPRT 0", "0", "RPRT 0", "1", "RPRT 0"]
+    assert rig.radio.r["TX"] == "0"
+
+
+def test_a_broken_link_does_not_leave_the_radio_transmitting(rig):
+    rig.x.rig.set_ptt(1)
+    rig.link.misses = 6
+    real = rig.link.query
+    rig.link.query = lambda p, c: (_ for _ in ()).throw(cat.CatError("unplugged"))
+    assert wait(lambda: not rig.link.connected, 3)
+    rig.link.query = real
+    assert wait(lambda: rig.link.connected and rig.radio.r["TX"] == "0", 5)
+
+
+def test_the_panel_itself_cannot_send_tx():
+    with pytest.raises(cat.CatError):
+        cat.check_set("TX1")

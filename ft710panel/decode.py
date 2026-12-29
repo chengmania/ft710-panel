@@ -30,11 +30,13 @@ class Cw:
     HOP = 40                                     # one envelope value every 5 ms
     SPAN = 800                                   # longest filter, 100 ms
     PULL = 70                                    # Hz the automatic tuning may move from the chosen tone
+    LEARN = 100
 
     def __init__(self, emit, tone=600.0):
         self.emit = emit
         self.mix, self.buf = Mixer(), np.zeros(0, complex)
         self.recent = np.zeros(4096)
+        self.count = self.began = 0              # envelope values so far, and at the start of this letter
         self.set_tone(tone)
         self.dit = 12.0                          # 20 WPM, in hops
         self.reset()
@@ -53,6 +55,13 @@ class Cw:
         self.locked = False
         self.code, self.spaced = [], True
         self.since_afc = 0
+
+    def resume(self):
+        """After one's own transmission: perhaps another station, but the noise is still the same."""
+        hist, floor = self.hist, self.floor
+        self.reset()
+        self.hist, self.floor = hist, floor
+        self.buf = np.zeros(0, complex)
 
     @property
     def wpm(self):
@@ -80,7 +89,7 @@ class Cw:
         self.hist.extend(env)
         # 20th percentile: in the gaps while someone sends, in the noise otherwise
         self.floor = float(np.percentile(self.hist, 20))
-        if len(self.hist) > 100:                             # half a second to learn the noise level first
+        if len(self.hist) > self.LEARN:                           # half a second to learn the noise level first
             for e in env:
                 self.step(float(e))
 
@@ -95,8 +104,11 @@ class Cw:
         best = float(f[m][np.argmax(p[m])])
         self.tone += 0.4 * (best - self.tone)
 
+    FALL = 0.9975                                # the peak level halves in about 1.4 s
+
     def step(self, e):
-        self.peak = max(e, self.peak * 0.9975)               # falls to half in about 1.4 s
+        self.count += 1
+        self.peak = max(e, self.peak * self.FALL)
         thr = max(self.peak * 0.5, self.floor * 6)
         on = e > thr
         if on == self.on:
@@ -126,6 +138,8 @@ class Cw:
     def end_mark(self, d):
         self.last_mark = d
         if self.locked:
+            if not self.code:
+                self.began = self.count - d
             self.marks.append(d)
             self.code.append(d)
 
@@ -228,6 +242,39 @@ class Cw:
         self.code.clear()
         self.spaced = False
         self.emit(MORSE.get(sym, "*" if len(sym) < 8 else ""))
+
+
+class Keyer(Cw):
+    """The operator's own sending: tone and speed are known from the radio's keyer, so nothing is guessed."""
+    LEARN, FALL = 10, 0.992
+
+    def __init__(self, emit, tone=600.0, wpm=20):
+        self.speed = wpm
+        super().__init__(emit, tone)
+
+    def set_speed(self, wpm):
+        self.speed = wpm
+        self.dit = self.unit = 1.2 / wpm * RATE / self.HOP
+        self.cut = self.unit * 2
+
+    def reset(self):
+        super().reset()
+        self.locked = True
+        self.set_speed(self.speed)
+
+    def afc(self):
+        pass
+
+    def learn(self):
+        pass
+
+    def gap_grows(self):
+        u, g = self.unit, self.run
+        if self.code and g > u * 2:
+            self.flush()
+        if not self.spaced and g > u * 5:
+            self.spaced = True
+            self.emit(" ")
 
 
 class Rtty:

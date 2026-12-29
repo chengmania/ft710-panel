@@ -77,9 +77,11 @@ MULTI has three positions: off, the radio's own oscilloscope and AF-FFT, and the
 - It listens to the radio's USB sound device, which other programs can use at the same time. It recognises that
   device by its USB hub and never listens to another one, such as a microphone.
 - It follows the radio's mode: CW, RTTY (45 baud, 170 Hz) or PSK31, at the radio's own pitch. The keys choose
-  another decoder; click a signal in the audio spectrum, or scroll there, to pick another tone. REV inverts RTTY.
-- White text is received, amber text was sent. CW messages sent from this program are shown from their text. Paddle
-  sending is decoded if the radio passes its sidetone to USB. Scroll the text to look back.
+  another decoder. REV inverts RTTY.
+- The picture on the left is the audio of the last seconds. Click on or near a signal to decode it, scroll there to
+  fine-tune. In CW, a click on the scope tunes to the nearest signal and then finds its tone.
+- White text is received, amber text was sent. While the radio transmits CW, a second decoder follows your own sending
+  at the keyer's exact speed and pitch. It needs the radio's sidetone in the USB audio. Scroll the text to look back.
 
 ## Other programs
 
@@ -92,8 +94,10 @@ flrig and like Hamlib's `rigctld`, on this computer only. The window title shows
 | QSSTV and other Hamlib programs | Model 2, "NET rigctl", address `localhost:4532` |
 | Programs that support flrig | Address 127.0.0.1, port 12345 |
 
-They can read and set frequency, mode, filter width and split, several of them at the same time. They cannot make the
-radio transmit through this program: such requests are refused. Close flrig and `rigctld` first, since they use the
+They can read and set frequency, mode, filter width and split, several of them at the same time, and they can key the
+radio, as through flrig. A transmission lasts until the program ends it; there is no time limit here, but the radio has
+its own (TX TIME OUT TIMER in its menu). Closing this program ends the transmission. For digital modes put the radio in
+DATA-U and let the program play its sound to the radio's USB audio device. Close flrig and `rigctld` first, since they use the
 same ports; `--flrig-port` and `--hamlib-port` choose others, 0 turns one off. With `--demo` both are off.
 
 ## Scope test

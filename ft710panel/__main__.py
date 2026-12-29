@@ -25,6 +25,7 @@ class Bridge(QObject):
     cat_status = Signal(bool, str)
     scope_status = Signal(bool, str)
     text = Signal(str)
+    sent = Signal(str, float)
     audio = Signal(object)
     audio_status = Signal(bool, str)
 
@@ -62,8 +63,9 @@ def build(demo=False, port=None):
     room = w.screen().availableGeometry()
     k = min(room.width() * 0.97 / FULL_W, room.height() * 0.9 / (H + KEYS_H), 1.4)
     w.resize(int(FULL_W * k), int((H + KEYS_H) * k))
-    w.decoder = Decoder(open_audio, b.text.emit, b.audio.emit, b.audio_status.emit)
+    w.decoder = Decoder(open_audio, b.text.emit, b.audio.emit, b.audio_status.emit, b.sent.emit)
     b.text.connect(w.set_text)
+    b.sent.connect(w.set_sent)
     b.audio.connect(w.set_audio)
     b.audio_status.connect(w.set_audio_status)
     b.state.connect(w.set_state)

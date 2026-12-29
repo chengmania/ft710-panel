@@ -28,7 +28,8 @@ RARE = ("KM1", "KM2", "KM3", "KM4", "KM5",               # CW message texts, and
         "EX020206", "EX020207", "EX020208", "EX020209", "EX020210")
 TX_METERS = ("RM3", "RM4", "RM5", "RM6", "RM7", "RM8")   # COMP ALC PO SWR ID VDD
 
-# Only these may ever be sent as "set" commands. No TX, MX, AC (tuner), VX, PS or menu (EX) commands.
+# Only these may be sent as "set" commands from the panel. No TX, MX, AC (tuner), VX, PS or menu (EX) commands.
+# TX is sent only by CatLink.key(), for a program such as fldigi that keys the radio.
 # KY and PB play a stored message: with BK-IN on, that transmits. They are sent only by a press on a
 # message key. Everything else here changes settings and cannot transmit.
 # ST (split) and CF (clarifier) only prepare a transmit frequency; CS is the CW spot tone in the speaker.
@@ -109,11 +110,23 @@ class CatLink(threading.Thread):
         self.wake = threading.Event()       # a set command is waiting
         self.misses = 0
         self.connected = False              # the state is current
+        self.keyed = False                  # another program is transmitting through us
 
     def send(self, cmd: str):
         """Queue a set command. Raises CatError if it is not on the safe list."""
         self.sets.put(check_set(cmd))
         self.wake.set()
+
+    def key(self, on: bool):
+        """Transmit or receive, for another program. Returns once the radio has been told."""
+        if not self.connected:
+            raise CatError("the radio is not connected")
+        self.keyed = on
+        told = threading.Event()
+        self.sets.put(("TX1" if on else "TX0", told))
+        self.wake.set()
+        if not told.wait(2):
+            raise CatError("the radio did not take the command")
 
     def query(self, port, cmd: str) -> bool:
         port.reset_input_buffer()
@@ -140,12 +153,15 @@ class CatLink(threading.Thread):
         return False
 
     def _drain(self, port):
-        last = {}
+        last, told = {}, []
         while True:
             try:
                 c = self.sets.get_nowait()
             except queue.Empty:
                 break
+            if isinstance(c, tuple):
+                told.append(c[1])
+                c = c[0]
             # keep only the newest of repeated tuning / level changes
             key = c[:5] if c[:2] == "CF" else c[:4] if c[:2] in ("SS", "BP", "CO") else c[:3] if c[:2] in ("AG", "RG", "SQ", "SF", "ML", "PR", "AS") else c[:2]
             if c[:2] in PRESSES:
@@ -155,6 +171,8 @@ class CatLink(threading.Thread):
         for c in last.values():
             port.write(c.encode() + b";")
             time.sleep(0.02)
+        for t in told:
+            t.set()
         return list(last.values())
 
     def run(self):
@@ -167,6 +185,9 @@ class CatLink(threading.Thread):
                     raise CatError("no FT-710 answering on this port")
                 while not self.sets.empty():    # never deliver stale commands after a break
                     self.sets.get_nowait()
+                if self.keyed:                  # the link broke during a transmission
+                    self.keyed = False
+                    port.write(b"TX0;")
                 for c in FAST + SLOW + RARE:
                     self.query(port, c)
                 self.connected = True
@@ -197,6 +218,8 @@ class CatLink(threading.Thread):
                         for c in TX_METERS[:4]:     # only meaningful while transmitting
                             self.state.pop(c, None)
                     for _ in range(5):
+                        if not self.sets.empty():
+                            break               # keying and tuning do not wait for the rest
                         self.query(port, SLOW[i % len(SLOW)])
                         i += 1
                     if i % 4 == 0:
@@ -205,6 +228,10 @@ class CatLink(threading.Thread):
                     self.on_state(State(self.state))
                     self.wake.wait(self.period)
                 self._drain(port)               # closing: deliver what is still waiting
+                if self.keyed:
+                    self.keyed = False
+                    port.write(b"TX0;")         # never leave the radio transmitting
+                    time.sleep(0.05)
             except Exception as e:              # unplugged, busy, powered off: report and retry
                 self.connected = False
                 self.on_status(False, str(e))

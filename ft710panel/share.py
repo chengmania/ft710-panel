@@ -1,7 +1,7 @@
 """Lets other programs share the radio while this one owns its port.
 
 It answers like flrig (XML-RPC, port 12345) and like Hamlib's rigctld (port 4532), on this computer only.
-Programs can read and set frequency, mode, filter width and split. Transmit requests are refused.
+Programs can read and set frequency, mode, filter width and split, and switch between receive and transmit.
 
 SPDX-License-Identifier: GPL-3.0-or-later
 Method names and reply formats follow flrig 2.0.10 and Hamlib 4.6.
@@ -122,8 +122,17 @@ class Rig:
         return int(self.get("TX", "0") != "0")
 
     def set_ptt(self, on):
-        if on:
-            raise Refused("this program does not transmit for others")
+        on = bool(on)
+        if not self.link.connected:
+            raise Offline
+        with self.lock:                          # the client asks for the state right after this
+            self.lead["TX"] = ("1" if on else "0", time.monotonic() + self.HOLD)
+        try:
+            self.link.key(on)
+        except cat.CatError:
+            with self.lock:
+                self.lead.pop("TX", None)
+            raise
 
     def split(self):
         return int(self.get("ST", "0") != "0")
@@ -295,7 +304,8 @@ def mask(codes):
 def dump_state():
     every = mask(HAMLIB_MODES)
     rows = ["1", "1049", "0",
-            f"30000.000000 75000000.000000 {every} -1 -1 0x40000003 0x1", "0 0 0 0 0 0 0", "0 0 0 0 0 0 0",
+            f"30000.000000 75000000.000000 {every} -1 -1 0x40000003 0x1", "0 0 0 0 0 0 0",
+            f"1800000.000000 54000000.000000 {every} 5000 100000 0x40000003 0x1", "0 0 0 0 0 0 0",
             f"{every} 10", "0 0"]
     # the first width of a mode is its normal one, then narrow and wide
     for codes, widths in (("128C", (3000, 1800, 4000)), ("3769E", (500, 250, 2400)), ("5", (9000,)), ("D", (6000,)),
@@ -303,7 +313,7 @@ def dump_state():
         rows += [f"{mask(codes)} {w}" for w in widths]
     levels = hex(sum(1 << b for b in GET_LEVELS.values()))
     rows += ["0 0", "0", "0", "0", "0", "0", "0", "0x0", "0x0", levels, "0x0", "0x0", "0x0",
-             "vfo_ops=0x0", "ptt_type=0x0", "targetable_vfo=0x0", "has_set_vfo=1", "has_get_vfo=1", "has_set_freq=1",
+             "vfo_ops=0x0", "ptt_type=0x1", "targetable_vfo=0x0", "has_set_vfo=1", "has_get_vfo=1", "has_set_freq=1",
              "has_get_freq=1", "has_set_conf=0", "has_get_conf=0", "has_power2mW=0", "has_mW2power=0", "timeout=1000",
              "rig_model=1049", "rigctld_version=FT-710 Panel", "done"]
     return rows
