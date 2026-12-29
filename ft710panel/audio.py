@@ -5,6 +5,7 @@ Uses PulseAudio's or PipeWire's parec, so other programs can listen at the same 
 """
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -72,6 +73,46 @@ class RadioAudio:
         self.p.terminate()
         self.p.stdout.close()
         self.p.wait(2)
+
+
+class NamedAudio:
+    """The same for Windows, where the user names the device: nothing there tells it apart from a microphone."""
+
+    def __init__(self, name, sd=None):
+        if not name:
+            raise AudioError("start with --audio NAME to choose the radio's sound (see INSTALL)")
+        if sd is None:
+            try:
+                import sounddevice as sd
+            except (ImportError, OSError):
+                raise AudioError("sounddevice is missing (pip install sounddevice)") from None
+        apis = sd.query_hostapis()               # MME converts to 8 kHz by itself
+        hits = [i for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0
+                and apis[d["hostapi"]]["name"] == "MME" and name.lower() in d["name"].lower()]
+        if len(hits) != 1:
+            raise AudioError(f"{len(hits) or 'no'} sound inputs match '{name}'")
+        self.q, self.rest = queue.Queue(200), b""
+        self.s = sd.RawInputStream(samplerate=decode.RATE, blocksize=400, device=hits[0], channels=1, dtype="int16",
+                                   callback=self.heard)
+        self.s.start()
+
+    def heard(self, data, frames, time_info, status):
+        try:
+            self.q.put_nowait(bytes(data))
+        except queue.Full:
+            pass
+
+    def read(self, n):
+        while len(self.rest) < n * 2:
+            try:
+                self.rest += self.q.get(timeout=2)
+            except queue.Empty:
+                raise AudioError("the radio's sound stopped") from None
+        d, self.rest = self.rest[:n * 2], self.rest[n * 2:]
+        return np.frombuffer(d, "<i2") / 32768
+
+    def close(self):
+        self.s.close()
 
 
 class Decoder(threading.Thread):

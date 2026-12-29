@@ -1,4 +1,4 @@
-"""python -m ft710panel [--demo] [--port /dev/...]
+"""python -m ft710panel [--demo] [--port /dev/... or COM5]
 
 SPDX-License-Identifier: GPL-3.0-or-later
 """
@@ -11,7 +11,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from . import cat, sim
-from .audio import AudioError, Decoder, RadioAudio
+from .audio import AudioError, Decoder, NamedAudio, RadioAudio
 from .ft4222 import FT4222
 from .panel import FULL_W, H, KEYS_H, Panel
 from .scope import ScopeReader
@@ -30,7 +30,7 @@ class Bridge(QObject):
     audio_status = Signal(bool, str)
 
 
-def build(demo=False, port=None):
+def build(demo=False, port=None, audio=None):
     b = Bridge()
     if demo:
         radio = sim.SimRadio()
@@ -52,6 +52,8 @@ def build(demo=False, port=None):
         open_scope = FT4222
 
         def open_audio():
+            if audio or sys.platform == "win32":
+                return NamedAudio(audio)
             path = port or cat.find_port()
             if not path:
                 raise AudioError("radio not found")
@@ -79,6 +81,10 @@ def main():
     ap = argparse.ArgumentParser(prog="ft710panel", description="Native front panel for the Yaesu FT-710")
     ap.add_argument("--demo", action="store_true", help="use a simulated radio")
     ap.add_argument("--port", help="serial port of the radio (default: found automatically)")
+    if sys.platform == "win32":
+        ap.add_argument("--audio", metavar="NAME", help="the radio's sound input, or part of its name")
+    else:
+        ap.set_defaults(audio=None)              # found automatically
     ap.add_argument("--flrig-port", type=int, metavar="N", help=f"share the radio like flrig (default {FLRIG_PORT}, 0: off)")
     ap.add_argument("--hamlib-port", type=int, metavar="N", help=f"share it like rigctld (default {HAMLIB_PORT}, 0: off)")
     a = ap.parse_args()
@@ -88,7 +94,7 @@ def main():
         a.hamlib_port = 0 if a.demo else HAMLIB_PORT
     app = QApplication(sys.argv[:1])
     app.setDesktopFileName("ft710panel")
-    w, link, scope, bridge = build(a.demo, a.port)
+    w, link, scope, bridge = build(a.demo, a.port, a.audio)
     # Leave the event loop with the window still in place. app.quit() would destroy it first, and a
     # repaint still on its way then crashes inside Qt's Wayland code.
     app.setQuitOnLastWindowClosed(False)

@@ -81,6 +81,38 @@ def test_finds_the_radios_sound_and_never_a_microphone():
             audio.find_source("", src, port)
 
 
+def test_named_sound_device_for_windows():
+    class Stream:
+        def __init__(self, device, callback, **kw):
+            self.device, self.cb, self.closed = device, callback, False
+
+        def start(self):
+            for v in (1000, -1000):
+                self.cb(np.full(300, v, "<i2").tobytes(), 300, None, None)
+
+        def close(self):
+            self.closed = True
+
+    class Sd:
+        RawInputStream = Stream
+
+        def query_hostapis(self): return [{"name": "MME"}, {"name": "Windows WASAPI"}]
+
+        def query_devices(self):
+            return [{"name": n, "hostapi": h, "max_input_channels": c} for n, h, c in (
+                ("Microphone (FIFINE)", 0, 2), ("Speakers (USB Audio Device)", 0, 0),
+                ("Microphone (USB Audio Device)", 0, 1), ("Microphone (USB Audio Device)", 1, 1))]
+    a = audio.NamedAudio("usb audio", Sd())
+    assert a.s.device == 2
+    x = a.read(400)
+    assert len(x) == 400 and x[0] > 0 > x[-1]
+    a.close()
+    assert a.s.closed
+    for name in (None, "", "Microphone", "nothing"):         # never guesses
+        with pytest.raises(audio.AudioError):
+            audio.NamedAudio(name, Sd())
+
+
 def test_decoder_thread_starts_stops_and_retries():
     radio, text, status, tries = sim.SimRadio(), [], [], []
     radio.r["MD0"] = "3"

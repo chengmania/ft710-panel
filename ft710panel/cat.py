@@ -3,6 +3,7 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 import glob
+import sys
 import queue
 import re
 import threading
@@ -70,7 +71,11 @@ def bandwidth(mode: str, code: int) -> int:
 
 def find_port() -> str | None:
     """The FT-710's 'Enhanced' port is interface 0 of its CP2105."""
-    hits = sorted(glob.glob("/dev/serial/by-id/*CP2105*-if00-port0"))
+    if sys.platform == "win32":
+        from serial.tools.list_ports import comports
+        hits = sorted(p.device for p in comports() if (p.vid, p.pid) == (0x10C4, 0xEA70) and "Enhanced" in (p.description or ""))
+    else:
+        hits = sorted(glob.glob("/dev/serial/by-id/*CP2105*-if00-port0"))
     return hits[0] if hits else None
 
 

@@ -8,6 +8,7 @@ Method names and reply formats follow flrig 2.0.10 and Hamlib 4.6.
 """
 import re
 import socketserver
+import sys
 import threading
 import time
 import xmlrpc.client
@@ -223,7 +224,8 @@ def flrig_methods(rig):
 
 
 class LocalServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = daemon_threads = True
+    daemon_threads = True
+    allow_reuse_address = sys.platform != "win32"            # there it would let two programs take the same port
 
     def handle_error(self, request, client_address):
         pass                                     # a client that went away

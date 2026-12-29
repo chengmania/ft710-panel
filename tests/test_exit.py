@@ -8,6 +8,7 @@ import time
 import pytest
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such signals")
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_clean_exit(sig):
     p = subprocess.Popen([sys.executable, "-X", "faulthandler", "-m", "ft710panel", "--demo"], stderr=subprocess.PIPE,
